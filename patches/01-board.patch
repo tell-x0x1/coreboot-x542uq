@@ -1,0 +1,1101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coreboot-x542uq <coreboot-x542uq@localhost>
+Date: Sun, 27 Dec 2026 12:00:00 +0000
+Subject: [PATCH] mb/asus/x542uq: Add ASUS VivoBook 15 X542UQ
+
+Kaby Lake-U laptop with an ITE IT8995 EC, 8 MiB flash.
+
+Memory (DDR4 SO-DIMM on channel B), GPIOs as the vendor firmware sets
+them, eDP panel and HDMI with libgfxinit, USB, SATA, PCIe (Ethernet,
+Wi-Fi, GeForce), I2C touchpad, S3.
+
+The vendor keeps the EC firmware in the first 128 KiB of the BIOS
+region. The flash layout reserves that area and the build puts the
+stock bytes back; it stops if the file is missing.
+
+data.vbt is not included.
+---
+ src/mainboard/asus/x542uq/Kconfig           |  46 ++
+ src/mainboard/asus/x542uq/Kconfig.name      |   4 +
+ src/mainboard/asus/x542uq/Makefile.mk       |  15 +
+ src/mainboard/asus/x542uq/acpi/ec.asl       |   1 +
+ src/mainboard/asus/x542uq/acpi/superio.asl  |   3 +
+ src/mainboard/asus/x542uq/devicetree.cb     |  97 +++
+ src/mainboard/asus/x542uq/dsdt.asl          |  21 +
+ src/mainboard/asus/x542uq/flash.fmd         |  14 +
+ src/mainboard/asus/x542uq/gma-mainboard.ads |  20 +
+ src/mainboard/asus/x542uq/gpio.h            | 692 ++++++++++++++++++++
+ src/mainboard/asus/x542uq/ramstage.c        |  10 +
+ src/mainboard/asus/x542uq/romstage.c        |  63 ++
+ 12 files changed, 986 insertions(+)
+ create mode 100644 src/mainboard/asus/x542uq/Kconfig
+ create mode 100644 src/mainboard/asus/x542uq/Kconfig.name
+ create mode 100644 src/mainboard/asus/x542uq/Makefile.mk
+ create mode 100644 src/mainboard/asus/x542uq/acpi/ec.asl
+ create mode 100644 src/mainboard/asus/x542uq/acpi/superio.asl
+ create mode 100644 src/mainboard/asus/x542uq/devicetree.cb
+ create mode 100644 src/mainboard/asus/x542uq/dsdt.asl
+ create mode 100644 src/mainboard/asus/x542uq/flash.fmd
+ create mode 100644 src/mainboard/asus/x542uq/gma-mainboard.ads
+ create mode 100644 src/mainboard/asus/x542uq/gpio.h
+ create mode 100644 src/mainboard/asus/x542uq/ramstage.c
+ create mode 100644 src/mainboard/asus/x542uq/romstage.c
+
+diff --git a/src/mainboard/asus/x542uq/Kconfig b/src/mainboard/asus/x542uq/Kconfig
+new file mode 100644
+index 00000000..fb57651d
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/Kconfig
+@@ -0,0 +1,46 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++if BOARD_ASUS_X542UQ
++
++config BOARD_SPECIFIC_OPTIONS
++	def_bool y
++	select BOARD_ROMSIZE_KB_8192
++	select DRIVERS_I2C_HID
++	select HAVE_ACPI_RESUME
++	select HAVE_ACPI_TABLES
++	select INTEL_GMA_HAVE_VBT
++	select MAINBOARD_HAS_LIBGFXINIT
++	select SOC_INTEL_KABYLAKE
++	select SYSTEM_TYPE_LAPTOP
++
++config MAINBOARD_DIR
++	default "asus/x542uq"
++
++# A laptop must stay off when power returns (battery or charger plugged
++# in, or the EC cutting power on a 4-second hold). The Intel PMC block
++# defaults to powering on.
++config POWER_STATE_DEFAULT_ON_AFTER_FAILURE
++	default n
++
++config MAINBOARD_PART_NUMBER
++	default "X542UQ"
++
++config DIMM_MAX
++	default 2
++
++config DIMM_SPD_SIZE
++	default 512
++
++config FMDFILE
++	default "src/mainboard/asus/x542uq/flash.fmd"
++
++config X542UQ_EC_AREA_FILE
++	string "Stock contents of the EC area (first 128 KiB of the BIOS region)"
++	default "binaries/x542uq/ec.bin"
++	help
++	  The first 128 KiB of the stock BIOS region (flash offset 0x200000),
++	  copied from a full dump of the original flash. ASUS stores the EC
++	  firmware there. The build refuses to produce an image without it,
++	  so a coreboot flash cannot wipe the EC firmware by accident.
++
++endif
+diff --git a/src/mainboard/asus/x542uq/Kconfig.name b/src/mainboard/asus/x542uq/Kconfig.name
+new file mode 100644
+index 00000000..4edec215
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/Kconfig.name
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config BOARD_ASUS_X542UQ
++	bool "X542UQ (experimental)"
+diff --git a/src/mainboard/asus/x542uq/Makefile.mk b/src/mainboard/asus/x542uq/Makefile.mk
+new file mode 100644
+index 00000000..c6c98ca0
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/Makefile.mk
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++romstage-y += romstage.c
++ramstage-y += ramstage.c
++ramstage-$(CONFIG_MAINBOARD_USE_LIBGFXINIT) += gma-mainboard.ads
++
++# Put the stock EC area back, byte for byte, at the start of the BIOS region.
++files_added::
++	@test -f $(CONFIG_X542UQ_EC_AREA_FILE) || { \
++		echo "ERROR: $(CONFIG_X542UQ_EC_AREA_FILE) not found."; \
++		echo "Extract it from your full stock dump with:"; \
++		echo "  dd if=stock.bin of=$(CONFIG_X542UQ_EC_AREA_FILE) bs=64K skip=32 count=2"; \
++		echo "Refusing to build an image that would erase the EC firmware."; \
++		exit 1; }
++	$(CBFSTOOL) $(obj)/coreboot.rom write -r EC -f $(CONFIG_X542UQ_EC_AREA_FILE) --fill-upward
+diff --git a/src/mainboard/asus/x542uq/acpi/ec.asl b/src/mainboard/asus/x542uq/acpi/ec.asl
+new file mode 100644
+index 00000000..853b0877
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/acpi/ec.asl
+@@ -0,0 +1 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
+diff --git a/src/mainboard/asus/x542uq/acpi/superio.asl b/src/mainboard/asus/x542uq/acpi/superio.asl
+new file mode 100644
+index 00000000..f27a68eb
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/acpi/superio.asl
+@@ -0,0 +1,3 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/* No board-specific Super I/O devices are described during initial bring-up. */
+diff --git a/src/mainboard/asus/x542uq/devicetree.cb b/src/mainboard/asus/x542uq/devicetree.cb
+new file mode 100644
+index 00000000..6b7caab1
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/devicetree.cb
+@@ -0,0 +1,97 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++chip soc/intel/skylake
++	register "SkipExtGfxScan" = "1"
++
++	# GPIO groups behind GPE0 DW0/1/2. From the stock ACPI tables: the EC's
++	# _GPE is 0x50 (GPP_E16) and _E26 handles GPP_D6.
++	register "gpe0_dw0" = "GPP_C"
++	register "gpe0_dw1" = "GPP_D"
++	register "gpe0_dw2" = "GPP_E"
++
++	# IGD displays (used by the OS for ACPI brightness control)
++	register "gfx" = "GMA_STATIC_DISPLAYS(0)"
++
++	# eDP panel power sequencing and backlight PWM, taken from the stock
++	# VBT (panel type 2): T1_T3 200 ms, T8 6 ms, T9 200 ms, T10 50 ms,
++	# T11_T12 500 ms, PCH PWM backlight at 200 Hz, normal polarity.
++	register "panel_cfg" = "{
++		.up_delay_ms		= 200,	// T1_T3
++		.down_delay_ms		=  50,	// T10
++		.cycle_delay_ms		= 500,	// T11_T12
++		.backlight_on_delay_ms	=   6,	// T8
++		.backlight_off_delay_ms	= 200,	// T9
++		.backlight_pwm_hz	= 200,
++	}"
++
++	# Touchpad on I2C1 at 400 kHz (stock ACPI: ETPD, address 0x15)
++	register "common_soc_config" = "{
++		.i2c[1] = {
++			.speed = I2C_SPEED_FAST,
++		},
++	}"
++	# I2C0 has nothing on it, but it is PCI function 0 of device 15h. If
++	# FSP disables it, the OS skips 15.1 and the touchpad controller is lost.
++	register "SerialIoDevMode" = "{
++		[PchSerialIoIndexI2C0] = PchSerialIoPci,
++		[PchSerialIoIndexI2C1] = PchSerialIoPci,
++	}"
++
++	device domain 0 on
++		device ref igpu on end
++		device ref sa_thermal on end
++		device ref south_xhci on
++			# Stock: right socket = USB 2.0 port 4 (USB 2.0 only),
++			# left sockets = USB 3.0 ports 1 and 4, webcam = USB 2.0
++			# port 6, Bluetooth = USB 2.0 port 8. The USB 2.0 halves of
++			# the left sockets are not mapped yet, so all ports stay on.
++			register "usb2_ports" = "{
++				[0] = USB2_PORT_MID(OC_SKIP),
++				[1] = USB2_PORT_MID(OC_SKIP),
++				[2] = USB2_PORT_MID(OC_SKIP),
++				[3] = USB2_PORT_MID(OC_SKIP),
++				[4] = USB2_PORT_MID(OC_SKIP),
++				[5] = USB2_PORT_MID(OC_SKIP),
++				[6] = USB2_PORT_MID(OC_SKIP),
++				[7] = USB2_PORT_MID(OC_SKIP),
++				[8] = USB2_PORT_MID(OC_SKIP),
++				[9] = USB2_PORT_MID(OC_SKIP),
++			}"
++			register "usb3_ports" = "{
++				[0] = USB3_PORT_DEFAULT(OC_SKIP),
++				[1] = USB3_PORT_DEFAULT(OC_SKIP),
++				[2] = USB3_PORT_DEFAULT(OC_SKIP),
++				[3] = USB3_PORT_DEFAULT(OC_SKIP),
++				[4] = USB3_PORT_DEFAULT(OC_SKIP),
++				[5] = USB3_PORT_DEFAULT(OC_SKIP),
++			}"
++		end
++		device ref thermal on end
++		device ref i2c0 on end
++		device ref i2c1 on
++			chip drivers/i2c/hid
++				register "generic.name" = ""TPD0""
++				register "generic.hid" = ""ELAN1200""
++				register "generic.desc" = ""ASUS Touchpad""
++				register "generic.irq" = "ACPI_IRQ_LEVEL_LOW(GPP_D13_IRQ)"
++				register "generic.detect" = "1"
++				register "hid_desc_reg_offset" = "0x01"
++				device i2c 0x15 on end
++			end
++		end
++		device ref heci1 on end
++		device ref sata on
++			# Stock: SSD and DVD drive on SATA, DEVSLP on ports 0 and 2.
++			register "SataPortsEnable" = "{ [0] = 1, [1] = 1, [2] = 1 }"
++		end
++		# PCIe devices seen under the stock firmware. All six CLKREQ# pins
++		# are native, so the clocks follow the devices; the root ports'
++		# CLKREQ power management stays off until the mapping is known.
++		device ref pcie_rp1 on end	# GeForce 940MX
++		device ref pcie_rp5 on end	# Realtek RTL8111 Ethernet
++		device ref pcie_rp6 on end	# Qualcomm Atheros QCA9377 Wi-Fi
++		device ref lpc_espi on
++		end
++		device ref smbus on end
++	end
++end
+diff --git a/src/mainboard/asus/x542uq/dsdt.asl b/src/mainboard/asus/x542uq/dsdt.asl
+new file mode 100644
+index 00000000..1de02745
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/dsdt.asl
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <acpi/acpi.h>
++
++DefinitionBlock ("dsdt.aml", "DSDT", ACPI_DSDT_REV_2, OEM_ID,
++		 ACPI_TABLE_CREATOR, COREBOOT_OEM_REVISION)
++{
++	#include <acpi/dsdt_top.asl>
++	#include <soc/intel/common/block/acpi/acpi/platform.asl>
++	#include <soc/intel/common/block/acpi/acpi/globalnvs.asl>
++	#include <cpu/intel/common/acpi/cpu.asl>
++
++	Device (\_SB.PCI0)
++	{
++		#include <soc/intel/skylake/acpi/systemagent.asl>
++		#include <soc/intel/skylake/acpi/pch.asl>
++		#include <drivers/intel/gma/acpi/default_brightness_levels.asl>
++	}
++
++	#include <southbridge/intel/common/acpi/sleepstates.asl>
++}
+diff --git a/src/mainboard/asus/x542uq/flash.fmd b/src/mainboard/asus/x542uq/flash.fmd
+new file mode 100644
+index 00000000..13ada4dd
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/flash.fmd
+@@ -0,0 +1,14 @@
++FLASH 0x800000 {
++	SI_DESC@0x000000 0x001000
++	SI_ME@0x001000 0x1ff000
++	SI_BIOS@0x200000 0x600000 {
++		# ASUS keeps EC firmware at the start of the BIOS region.
++		# Filled with the stock bytes at build time (see Makefile.mk).
++		EC@0x000000 0x020000
++		RW_MRC_CACHE@0x020000 0x010000
++		# SMMSTORE requires 64 KiB alignment
++		SMMSTORE@0x030000 0x080000
++		FMAP@0x0f0000 0x000200
++		COREBOOT(CBFS)@0x100000 0x500000
++	}
++}
+diff --git a/src/mainboard/asus/x542uq/gma-mainboard.ads b/src/mainboard/asus/x542uq/gma-mainboard.ads
+new file mode 100644
+index 00000000..a505204f
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/gma-mainboard.ads
+@@ -0,0 +1,20 @@
++-- SPDX-License-Identifier: GPL-2.0-only
++
++with HW.GFX.GMA;
++with HW.GFX.GMA.Display_Probing;
++
++use HW.GFX.GMA;
++use HW.GFX.GMA.Display_Probing;
++
++private package GMA.Mainboard is
++
++   -- From the stock VBT: eDP on DDI A, a DP/HDMI output on DDI B and
++   -- an HDMI output on DDI C (hot-plug pins GPP_E13/E14 are native).
++   ports : constant Port_List :=
++     (eDP,
++      DP1,
++      HDMI1,
++      HDMI2,
++      others => Disabled);
++
++end GMA.Mainboard;
+diff --git a/src/mainboard/asus/x542uq/gpio.h b/src/mainboard/asus/x542uq/gpio.h
+new file mode 100644
+index 00000000..f2a64daa
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/gpio.h
+@@ -0,0 +1,692 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef MAINBOARD_GPIO_H
++#define MAINBOARD_GPIO_H
++
++#include <gpio.h>
++
++/*
++ * Pad configuration of the stock ASUS firmware (BIOS 311), read with
++ * `inteltool -g` under stock Linux and converted with util/intelp2m.
++ * GPP_C6/C7 (SML1CLK/SML1DATA) were unreadable from the host and are
++ * left untouched.
++ */
++static const struct pad_config gpio_table[] = {
++	/* ------- GPIO Community 0 ------- */
++
++	/* ------- GPIO Group GPP_A ------- */
++
++	/* GPP_A0 - RCIN# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A0, NONE, DEEP, NF1),
++
++	/* GPP_A1 - LAD0 */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A1, NONE, DEEP, NF1),
++
++	/* GPP_A2 - LAD1 */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A2, NONE, DEEP, NF1),
++
++	/* GPP_A3 - LAD2 */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A3, NONE, DEEP, NF1),
++
++	/* GPP_A4 - LAD3 */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A4, NONE, DEEP, NF1),
++
++	/* GPP_A5 - LFRAME# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A5, NONE, DEEP, NF1),
++
++	/* GPP_A6 - SERIRQ */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A6, NONE, DEEP, NF1),
++
++	/* GPP_A7 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A7, 0, DEEP),
++
++	/* GPP_A8 - CLKRUN# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A8, NONE, DEEP, NF1),
++
++	/* GPP_A9 - CLKOUT_LPC0 */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A9, NONE, DEEP, NF1),
++
++	/* GPP_A10 - CLKOUT_LPC1 */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A10, NONE, DEEP, NF1),
++
++	/* GPP_A11 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A11, 0, DEEP),
++
++	/* GPP_A12 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A12, 0, DEEP),
++
++	/* GPP_A13 - SUSWARN#/SUSPWRDNACK */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A13, NONE, DEEP, NF1),
++
++	/* GPP_A14 - SUS_STAT# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A14, NONE, DEEP, NF1),
++
++	/* GPP_A15 - SUS_ACK# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_A15, NONE, DEEP, NF1),
++
++	/* GPP_A16 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A16, 0, DEEP),
++
++	/* GPP_A17 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A17, 0, DEEP),
++
++	/* GPP_A18 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A18, 0, DEEP),
++
++	/* GPP_A19 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A19, 0, DEEP),
++
++	/* GPP_A20 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A20, 0, DEEP),
++
++	/* GPP_A21 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A21, 0, DEEP),
++
++	/* GPP_A22 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A22, 0, DEEP),
++
++	/* GPP_A23 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_A23, 0, DEEP),
++
++	/* ------- GPIO Group GPP_B ------- */
++
++	/* GPP_B0 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B0, 0, DEEP),
++
++	/* GPP_B1 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B1, 0, DEEP),
++
++	/* GPP_B2 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B2, 0, DEEP),
++
++	/* GPP_B3 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B3, 0, DEEP),
++
++	/* GPP_B4 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B4, 0, DEEP),
++
++	/* GPP_B5 - SRCCLKREQ0# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B5, NONE, DEEP, NF1),
++
++	/* GPP_B6 - SRCCLKREQ1# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B6, NONE, DEEP, NF1),
++
++	/* GPP_B7 - SRCCLKREQ2# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B7, NONE, DEEP, NF1),
++
++	/* GPP_B8 - SRCCLKREQ3# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B8, NONE, DEEP, NF1),
++
++	/* GPP_B9 - SRCCLKREQ4# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B9, NONE, DEEP, NF1),
++
++	/* GPP_B10 - SRCCLKREQ5# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B10, NONE, DEEP, NF1),
++
++	/* GPP_B11 - EXT_PWR_GATE# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B11, NONE, DEEP, NF1),
++
++	/* GPP_B12 - SLP_S0# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B12, NONE, DEEP, NF1),
++
++	/* GPP_B13 - PLTRST# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B13, NONE, DEEP, NF1),
++
++	/* GPP_B14 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B14, 0, DEEP),
++
++	/* GPP_B15 - GSPI0_CS# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B15, NONE, DEEP, NF1),
++
++	/* GPP_B16 - GSPI0_CLK */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B16, NONE, DEEP, NF1),
++
++	/* GPP_B17 - GSPI0_MISO */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B17, NONE, DEEP, NF1),
++
++	/* GPP_B18 - GSPI0_MOSI */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B18, NONE, DEEP, NF1),
++
++	/* GPP_B19 - GPIO */
++	/* DW0: 0x44000201, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B19, 1, DEEP),
++
++	/* GPP_B20 - GPIO */
++	/* DW0: 0x44000201, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B20, 1, DEEP),
++
++	/* GPP_B21 - GPIO */
++	/* DW0: 0x44000100, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_B21, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_B22 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_B22, 0, DEEP),
++
++	/* GPP_B23 - SML1ALERT# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_B23, NONE, DEEP, NF1),
++
++	/* ------- GPIO Community 1 ------- */
++
++	/* ------- GPIO Group GPP_C ------- */
++
++	/* GPP_C0 - SMBCLK */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C0, NONE, DEEP, NF1),
++
++	/* GPP_C1 - SMBDATA */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C1, NONE, DEEP, NF1),
++
++	/* GPP_C2 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_C2, 0, DEEP),
++
++	/* GPP_C3 - SML0CLK */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C3, NONE, DEEP, NF1),
++
++	/* GPP_C4 - SML0DATA */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C4, NONE, DEEP, NF1),
++
++	/* GPP_C5 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_C5, 0, DEEP),
++
++	/* GPP_C6 - RESERVED */
++
++	/* GPP_C7 - RESERVED */
++
++	/* GPP_C8 - UART0_RXD */
++	/* DW0: 0x44000600, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C8, NONE, DEEP, NF1),
++
++	/* GPP_C9 - UART0_TXD */
++	/* DW0: 0x44000600, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C9, NONE, DEEP, NF1),
++
++	/* GPP_C10 - UART0_RTS# */
++	/* DW0: 0x44000600, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C10, NONE, DEEP, NF1),
++
++	/* GPP_C11 - UART0_CTS# */
++	/* DW0: 0x44000602, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C11, NONE, DEEP, NF1),
++
++	/* GPP_C12 - GPIO */
++	/* DW0: 0x44000102, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_C12, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_C13 - GPIO */
++	/* DW0: 0x44000100, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_C13, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_C14 - GPIO */
++	/* DW0: 0x44000102, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_C14, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_C15 - GPIO */
++	/* DW0: 0x84000201, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_C15, 1, PLTRST),
++
++	/* GPP_C16 - I2C0_SDA */
++	/* DW0: 0x44000600, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C16, NONE, DEEP, NF1),
++
++	/* GPP_C17 - I2C0_SCL */
++	/* DW0: 0x44000600, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C17, NONE, DEEP, NF1),
++
++	/* GPP_C18 - I2C1_SDA */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C18, NONE, DEEP, NF1),
++
++	/* GPP_C19 - I2C1_SCL */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_C19, NONE, DEEP, NF1),
++
++	/* GPP_C20 - GPIO */
++	/* DW0: 0x44000100, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_C20, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_C21 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_C21, 0, DEEP),
++
++	/* GPP_C22 - GPIO */
++	/* DW0: 0x44000201, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_C22, 1, DEEP),
++
++	/* GPP_C23 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_C23, 0, DEEP),
++
++	/* ------- GPIO Group GPP_D ------- */
++
++	/* GPP_D0 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D0, 0, DEEP),
++
++	/* GPP_D1 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D1, 0, DEEP),
++
++	/* GPP_D2 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D2, 0, DEEP),
++
++	/* GPP_D3 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D3, 0, DEEP),
++
++	/* GPP_D4 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D4, 0, DEEP),
++
++	/* GPP_D5 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D5, 0, DEEP),
++
++	/* GPP_D6 - GPIO */
++	/* DW0: 0x82880102, DW1: 0x00000000 */
++	PAD_CFG_GPI_SCI_LOW(GPP_D6, NONE, PLTRST, EDGE_SINGLE),	/* SCI -> GPE 0x26 (stock _E26: SATA notify) */
++
++	/* GPP_D7 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D7, 0, DEEP),
++
++	/* GPP_D8 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D8, 0, DEEP),
++
++	/* GPP_D9 - GPIO */
++	/* DW0: 0x44000100, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_D9, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_D10 - GPIO */
++	/* DW0: 0x44000100, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_D10, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_D11 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D11, 0, DEEP),
++
++	/* GPP_D12 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D12, 0, DEEP),
++
++	/* GPP_D13 - GPIO */
++	/* DW0: 0x80100102, DW1: 0x00000000 */
++	PAD_CFG_GPI_APIC_HIGH(GPP_D13, NONE, PLTRST),	/* touchpad interrupt, IRQ 0x6d */
++
++	/* GPP_D14 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D14, 0, DEEP),
++
++	/* GPP_D15 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D15, 0, DEEP),
++
++	/* GPP_D16 - GPIO */
++	/* DW0: 0x80100102, DW1: 0x00000000 */
++	PAD_CFG_GPI_APIC_HIGH(GPP_D16, NONE, PLTRST),	/* IRQ 0x70, unknown user */
++
++	/* GPP_D17 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D17, 0, DEEP),
++
++	/* GPP_D18 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D18, 0, DEEP),
++
++	/* GPP_D19 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D19, 0, DEEP),
++
++	/* GPP_D20 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D20, 0, DEEP),
++
++	/* GPP_D21 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D21, 0, DEEP),
++
++	/* GPP_D22 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D22, 0, DEEP),
++
++	/* GPP_D23 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_D23, 0, DEEP),
++
++	/* ------- GPIO Group GPP_E ------- */
++
++	/* GPP_E0 - GPIO */
++	/* DW0: 0x44000100, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_E0, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_E1 - GPIO */
++	/* DW0: 0x44000100, DW1: 0x00000000 */
++	PAD_CFG_GPI_TRIG_OWN(GPP_E1, NONE, DEEP, OFF, ACPI),
++
++	/* GPP_E2 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_E2, 0, DEEP),
++
++	/* GPP_E3 - GPIO */
++	/* DW0: 0x04000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_E3, 0, RSMRST),
++
++	/* GPP_E4 - SATA_DEVSLP0 */
++	/* DW0: 0x04000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E4, NONE, RSMRST, NF1),
++
++	/* GPP_E5 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_E5, 0, DEEP),
++
++	/* GPP_E6 - SATA_DEVSLP2 */
++	/* DW0: 0x04000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E6, NONE, RSMRST, NF1),
++
++	/* GPP_E7 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_E7, 0, DEEP),
++
++	/* GPP_E8 - SATALED# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E8, NONE, DEEP, NF1),
++
++	/* GPP_E9 - USB2_OC0# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E9, NONE, DEEP, NF1),
++
++	/* GPP_E10 - USB2_OC1# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E10, NONE, DEEP, NF1),
++
++	/* GPP_E11 - USB2_OC2# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E11, NONE, DEEP, NF1),
++
++	/* GPP_E12 - USB2_OC3# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E12, NONE, DEEP, NF1),
++
++	/* GPP_E13 - DDPB_HPD0 */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E13, NONE, DEEP, NF1),
++
++	/* GPP_E14 - DDPC_HPD1 */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E14, NONE, DEEP, NF1),
++
++	/* GPP_E15 - GPIO */
++	/* DW0: 0x42840102, DW1: 0x00000000 */
++	PAD_CFG_GPI_SMI_LOW(GPP_E15, NONE, DEEP, EDGE_SINGLE),	/* SMI from the EC? */
++
++	/* GPP_E16 - GPIO */
++	/* DW0: 0x80880102, DW1: 0x00000000 */
++	PAD_CFG_GPI_SCI_LOW(GPP_E16, NONE, PLTRST, LEVEL),	/* EC SCI -> GPE 0x50 */
++
++	/* GPP_E17 - EDP_HPD */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E17, NONE, DEEP, NF1),
++
++	/* GPP_E18 - DDPB_CTRLCLK */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E18, NONE, DEEP, NF1),
++
++	/* GPP_E19 - DDPB_CTRLDATA */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E19, NONE, DEEP, NF1),
++
++	/* GPP_E20 - DDPC_CTRLCLK */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E20, NONE, DEEP, NF1),
++
++	/* GPP_E21 - DDPC_CTRLDATA */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_E21, NONE, DEEP, NF1),
++
++	/* GPP_E22 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_E22, 0, DEEP),
++
++	/* GPP_E23 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_E23, 0, DEEP),
++
++	/* ------- GPIO Community 2 ------- */
++
++	/* -------- GPIO Group GPD -------- */
++
++	/* GPD0 - BATLOW# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPD0, NONE, DEEP, NF1),
++
++	/* GPD1 - ACPRESENT */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPD1, NONE, DEEP, NF1),
++
++	/* GPD2 - GPIO */
++	/* DW0: 0x44000300, DW1: 0x00000000 */
++	PAD_NC(GPD2, NONE),
++
++	/* GPD3 - PWRBTN# */
++	/* DW0: 0x44000702, DW1: 0x00000000 */
++	PAD_CFG_NF(GPD3, NONE, DEEP, NF1),
++
++	/* GPD4 - SLP_S3# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPD4, NONE, DEEP, NF1),
++
++	/* GPD5 - SLP_S4# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPD5, NONE, DEEP, NF1),
++
++	/* GPD6 - SLP_A# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPD6, NONE, DEEP, NF1),
++
++	/* GPD7 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPD7, 0, DEEP),
++
++	/* GPD8 - SUSCLK */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPD8, NONE, DEEP, NF1),
++
++	/* GPD9 - GPIO */
++	/* DW0: 0x44000300, DW1: 0x00000000 */
++	PAD_NC(GPD9, NONE),
++
++	/* GPD10 - SLP_S5# */
++	/* DW0: 0x44000700, DW1: 0x00000000 */
++	PAD_CFG_NF(GPD10, NONE, DEEP, NF1),
++
++	/* GPD11 - GPIO */
++	/* DW0: 0x44000300, DW1: 0x00000000 */
++	PAD_NC(GPD11, NONE),
++
++	/* ------- GPIO Community 3 ------- */
++
++	/* ------- GPIO Group GPP_F ------- */
++
++	/* GPP_F0 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F0, 0, DEEP),
++
++	/* GPP_F1 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F1, 0, DEEP),
++
++	/* GPP_F2 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F2, 0, DEEP),
++
++	/* GPP_F3 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F3, 0, DEEP),
++
++	/* GPP_F4 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F4, 0, DEEP),
++
++	/* GPP_F5 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F5, 0, DEEP),
++
++	/* GPP_F6 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F6, 0, DEEP),
++
++	/* GPP_F7 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F7, 0, DEEP),
++
++	/* GPP_F8 - I2C4_SDA */
++	/* DW0: 0x44000600, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_F8, NONE, DEEP, NF1),
++
++	/* GPP_F9 - I2C4_SCL */
++	/* DW0: 0x44000600, DW1: 0x00000000 */
++	PAD_CFG_NF(GPP_F9, NONE, DEEP, NF1),
++
++	/* GPP_F10 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F10, 0, DEEP),
++
++	/* GPP_F11 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F11, 0, DEEP),
++
++	/* GPP_F12 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F12, 0, DEEP),
++
++	/* GPP_F13 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F13, 0, DEEP),
++
++	/* GPP_F14 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F14, 0, DEEP),
++
++	/* GPP_F15 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F15, 0, DEEP),
++
++	/* GPP_F16 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F16, 0, DEEP),
++
++	/* GPP_F17 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F17, 0, DEEP),
++
++	/* GPP_F18 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F18, 0, DEEP),
++
++	/* GPP_F19 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F19, 0, DEEP),
++
++	/* GPP_F20 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F20, 0, DEEP),
++
++	/* GPP_F21 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F21, 0, DEEP),
++
++	/* GPP_F22 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F22, 0, DEEP),
++
++	/* GPP_F23 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_F23, 0, DEEP),
++
++	/* ------- GPIO Group GPP_G ------- */
++
++	/* GPP_G0 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_G0, 0, DEEP),
++
++	/* GPP_G1 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_G1, 0, DEEP),
++
++	/* GPP_G2 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_G2, 0, DEEP),
++
++	/* GPP_G3 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_G3, 0, DEEP),
++
++	/* GPP_G4 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_G4, 0, DEEP),
++
++	/* GPP_G5 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_G5, 0, DEEP),
++
++	/* GPP_G6 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_G6, 0, DEEP),
++
++	/* GPP_G7 - GPIO */
++	/* DW0: 0x44000200, DW1: 0x00000000 */
++	PAD_CFG_GPO(GPP_G7, 0, DEEP),
++};
++
++#endif /* MAINBOARD_GPIO_H */
+diff --git a/src/mainboard/asus/x542uq/ramstage.c b/src/mainboard/asus/x542uq/ramstage.c
+new file mode 100644
+index 00000000..5d57d9a1
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/ramstage.c
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <soc/ramstage.h>
++#include "gpio.h"
++
++void mainboard_silicon_init_params(FSP_S_CONFIG *params)
++{
++	/* Pads first: device power, USB switches and interrupts depend on them. */
++	gpio_configure_pads(gpio_table, ARRAY_SIZE(gpio_table));
++}
+diff --git a/src/mainboard/asus/x542uq/romstage.c b/src/mainboard/asus/x542uq/romstage.c
+new file mode 100644
+index 00000000..4f9996c2
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/romstage.c
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <commonlib/bsd/helpers.h>
++#include <console/console.h>
++#include <gpio.h>
++#include <soc/romstage.h>
++#include <spd_bin.h>
++#include <string.h>
++
++/* BIOS 311 configures both SPD bus pads as native function 1. */
++static const struct pad_config spd_bus_pads[] = {
++	_PAD_CFG_STRUCT(GPP_C0, PAD_FUNC(NF1) | PAD_RESET(DEEP) |
++			PAD_TRIG(OFF) | PAD_BUF(TX_RX_DISABLE), 0),
++	_PAD_CFG_STRUCT(GPP_C1, PAD_FUNC(NF1) | PAD_RESET(DEEP) |
++			PAD_TRIG(OFF) | PAD_BUF(TX_RX_DISABLE), 0),
++};
++
++/*
++ * DDR4 board settings. The Kaby Lake FSP's built-in defaults are for Intel's
++ * LPDDR3 reference board (RcompResistor 200/81/162, CaVrefConfig 0,
++ * DqPinsInterleaved 0), so a DDR4 board has to override them. These are
++ * Intel's DDR4 reference values, as used by the in-tree Kaby Lake-U DDR4
++ * boards (clevo/kbl-u, system76/kbl-u, 51nb/x210, protectli/vault_kbl).
++ * TODO: confirm against the ASUS BIOS 311 image.
++ */
++static const u16 rcomp_resistors[3] = { 121, 81, 100 };
++static const u16 rcomp_targets[5] = { 100, 40, 20, 20, 26 };
++
++/* Most DDR4 SO-DIMM designs are interleaved. If training fails, try 0. */
++#define X542UQ_DQ_PINS_INTERLEAVED	1
++
++void mainboard_memory_init_params(FSPM_UPD *mupd)
++{
++	FSP_M_CONFIG *mem = &mupd->FspmConfig;
++	/* Stock SMBIOS and SPD identify the installed SO-DIMM as B0, at 0x52. */
++	struct spd_block spd = { .addr_map = { [1] = 0x52 } };
++
++	_Static_assert(sizeof(mem->RcompResistor) == sizeof(rcomp_resistors),
++		       "RcompResistor size mismatch");
++	_Static_assert(sizeof(mem->RcompTarget) == sizeof(rcomp_targets),
++		       "RcompTarget size mismatch");
++
++	gpio_configure_pads(spd_bus_pads, ARRAY_SIZE(spd_bus_pads));
++	get_spd_smbus(&spd);
++	if (!spd.spd_array[1])
++		die("X542UQ: failed to read Channel B DIMM 0 SPD at 0x52\n");
++	dump_spd_info(&spd);
++
++	memcpy(mem->RcompResistor, rcomp_resistors, sizeof(mem->RcompResistor));
++	memcpy(mem->RcompTarget, rcomp_targets, sizeof(mem->RcompTarget));
++	mem->CaVrefConfig = 2;	/* VREF_CA to CH_A, VREF_DQ_B to CH_B (DDR4) */
++	mem->DqPinsInterleaved = X542UQ_DQ_PINS_INTERLEAVED;
++
++	mem->MemorySpdDataLen = spd.len;
++	mem->MemorySpdPtr00 = 0;	/* channel A is empty (stock SMBIOS) */
++	mem->MemorySpdPtr01 = 0;
++	mem->MemorySpdPtr10 = (uintptr_t)spd.spd_array[1];
++	mem->MemorySpdPtr11 = 0;
++
++	printk(BIOS_INFO, "X542UQ: FSP-M: CaVref=%u DqInterleaved=%u Rcomp=%u/%u/%u\n",
++	       mem->CaVrefConfig, mem->DqPinsInterleaved, mem->RcompResistor[0],
++	       mem->RcompResistor[1], mem->RcompResistor[2]);
++}

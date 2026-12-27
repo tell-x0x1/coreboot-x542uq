@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coreboot-x542uq <coreboot-x542uq@localhost>
+Date: Sun, 27 Dec 2026 12:00:00 +0000
+Subject: [PATCH] mb/asus/x542uq: Set up the EC
+
+- Clear the fan lock-out the EC sets when it cannot find the GeForce's
+  temperature sensor.
+- Tell the EC that boot is complete, so it watches the sleep signals.
+- Tell the EC the target sleep state from SMM before the PCH enters it.
+- Make the EC deliver its events as ACPI queries.
+
+Opens the two LPC I/O ranges the EC uses.
+---
+ src/mainboard/asus/x542uq/Makefile.mk   |   4 +
+ src/mainboard/asus/x542uq/devicetree.cb |   5 +
+ src/mainboard/asus/x542uq/ec.c          | 163 ++++++++++++++++++++++++
+ src/mainboard/asus/x542uq/ec.h          |  20 +++
+ src/mainboard/asus/x542uq/ramstage.c    |  16 +++
+ src/mainboard/asus/x542uq/romstage.c    |   5 +
+ src/mainboard/asus/x542uq/smihandler.c  |  10 ++
+ 7 files changed, 223 insertions(+)
+ create mode 100644 src/mainboard/asus/x542uq/ec.c
+ create mode 100644 src/mainboard/asus/x542uq/ec.h
+ create mode 100644 src/mainboard/asus/x542uq/smihandler.c
+
+diff --git a/src/mainboard/asus/x542uq/Makefile.mk b/src/mainboard/asus/x542uq/Makefile.mk
+index c6c98ca0..fa59148d 100644
+--- a/src/mainboard/asus/x542uq/Makefile.mk
++++ b/src/mainboard/asus/x542uq/Makefile.mk
+@@ -1,7 +1,11 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
++romstage-y += ec.c
+ romstage-y += romstage.c
++ramstage-y += ec.c
+ ramstage-y += ramstage.c
++smm-y += ec.c
++smm-y += smihandler.c
+ ramstage-$(CONFIG_MAINBOARD_USE_LIBGFXINIT) += gma-mainboard.ads
+ 
+ # Put the stock EC area back, byte for byte, at the start of the BIOS region.
+diff --git a/src/mainboard/asus/x542uq/devicetree.cb b/src/mainboard/asus/x542uq/devicetree.cb
+index 6b7caab1..2e967264 100644
+--- a/src/mainboard/asus/x542uq/devicetree.cb
++++ b/src/mainboard/asus/x542uq/devicetree.cb
+@@ -91,6 +91,11 @@ chip soc/intel/skylake
+ 		device ref pcie_rp5 on end	# Realtek RTL8111 Ethernet
+ 		device ref pcie_rp6 on end	# Qualcomm Atheros QCA9377 Wi-Fi
+ 		device ref lpc_espi on
++			# EC RAM window used by the stock ACPI code (BRIH/BRAM)
++			register "gen1_dec" = "LPC_IO(0x380, 0x10)"
++			# EC host channels set up by the EC firmware: PMC3 0x257/0x258,
++			# BRAM 0x25a, PMC2 0x25c (data) / 0x25d (command/status)
++			register "gen2_dec" = "LPC_IO(0x250, 0x10)"
+ 		end
+ 		device ref smbus on end
+ 	end
+diff --git a/src/mainboard/asus/x542uq/ec.c b/src/mainboard/asus/x542uq/ec.c
+new file mode 100644
+index 00000000..9d0a02b5
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/ec.c
+@@ -0,0 +1,163 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <arch/io.h>
++#include <console/console.h>
++#include <delay.h>
++#include <types.h>
++
++#include "ec.h"
++
++/*
++ * EC memory window, decoded through LPC generic range 0x380 (gen1_dec in
++ * the devicetree, opened in the bootblock). The vendor ACPI uses it the same
++ * way: high address byte to 0x381, low byte to 0x382, data at 0x383.
++ */
++#define EC_WIN_HI	0x381
++#define EC_WIN_LO	0x382
++#define EC_WIN_DATA	0x383
++
++/* EC memory locations, from the EC firmware (F0KL2301.X542UQ.005) */
++#define EC_SENSOR_ERR	0x0390	/* = ACPI EC 0x90; bits 0-1: sensor missing */
++#define EC_FAN_STEP	0x0397	/* = ACPI EC 0x97 */
++#define EC_GPU_CFG	0x0520	/* 0x8b: GPU on, poll its sensor; 0x89: off */
++#define EC_FAN1_CFG	0x0521	/* bit 6: force full speed; bits 4-5: mode */
++#define EC_FAN2_CFG	0x0522	/* bit 6: force full speed */
++#define EC_GPU_TEMP0	0x03a4
++#define EC_GPU_TEMP1	0x03a5
++#define EC_SLEEP_TARGET	0x04f2	/* written by EC command 0x8b */
++#define EC_HOST_FLAGS	0x04f0	/* written by EC command 0x93 */
++#define  EC_HOST_IGNORE_SLP	(1 << 2)	/* EC default: ignore SLP_S3#/S4# */
++#define  EC_HOST_READY		(1 << 1)
++#define  EC_HOST_NO_BOOT_WDT	(1 << 0)	/* stop the EC's boot watchdog */
++#define  EC_HOST_SCI_EVENTS	(1 << 4)	/* deliver events as SCI queries */
++
++/* Second EC command channel (PMC2), decoded through gen2_dec */
++#define EC_PMC2_DATA	0x25c
++#define EC_PMC2_CMD	0x25d
++#define  EC_PMC2_IBF	(1 << 1)
++#define EC_CMD_HOTKEY_DRIVER	0xca	/* 0x17: vendor hotkey driver mode, 0x16: ACPI events */
++
++static u8 ec_win_read(u16 addr)
++{
++	outb(addr >> 8, EC_WIN_HI);
++	outb(addr & 0xff, EC_WIN_LO);
++	return inb(EC_WIN_DATA);
++}
++
++static void ec_win_write(u16 addr, u8 val)
++{
++	outb(addr >> 8, EC_WIN_HI);
++	outb(addr & 0xff, EC_WIN_LO);
++	outb(val, EC_WIN_DATA);
++}
++
++/*
++ * At every power-on and resume the EC looks for the GeForce's SMBus
++ * temperature sensor while EC_GPU_CFG says "GPU on" (its default). coreboot
++ * does not power the GeForce, so the search fails: the EC records a sensor
++ * error and sets the "force full speed" bit in both fan configs.
++ * Tell the EC the GPU is off, as the vendor _OFF method does, and clear
++ * the error and the force bits so the normal fan curve runs.
++ * Called early in romstage and again before the payload, in case the EC
++ * searches after the first call.
++ */
++void x542uq_ec_fan_fixup(void)
++{
++	const u8 gpu = ec_win_read(EC_GPU_CFG);
++	const u8 err = ec_win_read(EC_SENSOR_ERR);
++	const u8 step = ec_win_read(EC_FAN_STEP);
++
++	if (gpu != 0x89 && gpu != 0x8b) {
++		printk(BIOS_WARNING, "X542UQ: EC GPU config is %02x, leaving the fan alone\n",
++		       gpu);
++		return;
++	}
++
++	if (gpu == 0x8b) {
++		ec_win_write(EC_FAN1_CFG, ec_win_read(EC_FAN1_CFG) & 0xcf);
++		ec_win_write(EC_GPU_CFG, 0x89);
++		ec_win_write(EC_GPU_TEMP0, 0);
++		ec_win_write(EC_GPU_TEMP1, 0);
++	}
++	ec_win_write(EC_SENSOR_ERR, 0);
++	ec_win_write(EC_FAN1_CFG, ec_win_read(EC_FAN1_CFG) & ~0x40);
++	ec_win_write(EC_FAN2_CFG, ec_win_read(EC_FAN2_CFG) & ~0x40);
++
++	printk(BIOS_INFO, "X542UQ: EC GPU %02x -> 89, sensor error %02x -> 00, "
++	       "fan step was %u; fan configs now %02x/%02x\n", gpu, err, step,
++	       ec_win_read(EC_FAN1_CFG), ec_win_read(EC_FAN2_CFG));
++}
++
++/*
++ * The vendor SMM tells the EC the target sleep state before the PCH enters
++ * it (_PTS -> SMI -> EC command 0x8b with 3, 4 or 5), and that command only
++ * stores the state here. Without it the EC treats the transition as
++ * unexpected: it skips its normal power-off path, starts a countdown and
++ * later forces the rails off. The EC clears it again at power-on and resume.
++ */
++void x542uq_ec_sleep_notice(u8 slp_typ)
++{
++	if (slp_typ >= 3 && slp_typ <= 5)
++		ec_win_write(EC_SLEEP_TARGET, slp_typ);
++}
++
++/*
++ * The EC starts with EC_HOST_IGNORE_SLP set and only watches SLP_S3# and
++ * SLP_S4# after the host sends EC command 0x93 with argument 0 at the end
++ * of boot. Without that it never notices sleep or power-off: the power LED
++ * stays on and it keeps polling the unpowered CPU, which later forces the
++ * fan to full. Do what command 0x93(0) does.
++ */
++void x542uq_ec_boot_done(void)
++{
++	const u8 flags = ec_win_read(EC_HOST_FLAGS);
++
++	ec_win_write(EC_HOST_FLAGS, (flags & ~EC_HOST_IGNORE_SLP) |
++		     EC_HOST_READY | EC_HOST_NO_BOOT_WDT);
++	printk(BIOS_INFO, "X542UQ: EC host flags %02x -> %02x\n", flags,
++	       ec_win_read(EC_HOST_FLAGS));
++}
++
++static bool ec_pmc2_wait_ibf_clear(void)
++{
++	for (int i = 0; i < 10000; i++) {	/* up to 100 ms */
++		if (!(inb(EC_PMC2_CMD) & EC_PMC2_IBF))
++			return true;
++		udelay(10);
++	}
++	return false;
++}
++
++/* Send a command with one data byte on PMC2; no response is expected. */
++static bool ec_pmc2_cmd(u8 cmd, u8 data)
++{
++	if (!ec_pmc2_wait_ibf_clear())
++		return false;
++	outb(cmd, EC_PMC2_CMD);
++	if (!ec_pmc2_wait_ibf_clear())
++		return false;
++	outb(data, EC_PMC2_DATA);
++	return ec_pmc2_wait_ibf_clear();
++}
++
++/*
++ * EC event delivery. With its "hotkey driver" flag set (EC command
++ * 0xca(0x17), which turned out to be the EC's power-on default), the EC
++ * puts Fn-key, lid and similar events into a private queue and only sends
++ * a marker (E1 33, seen by Linux as a stuck "h") through the keyboard
++ * stream, for the vendor's Windows hotkey driver to fetch them. With the
++ * flag cleared (0xca(0x16)) every event goes into the ACPI SCI queue and
++ * reaches the _Qxx methods. EC_HOST_SCI_EVENTS mirrors EC command 0x93(3).
++ * Runs on every boot and resume.
++ */
++void x542uq_ec_acpi_mode(void)
++{
++	ec_win_write(EC_HOST_FLAGS, ec_win_read(EC_HOST_FLAGS) | EC_HOST_SCI_EVENTS);
++
++	if (ec_pmc2_cmd(EC_CMD_HOTKEY_DRIVER, 0x16))
++		printk(BIOS_INFO, "X542UQ: EC events go to ACPI, host flags %02x\n",
++		       ec_win_read(EC_HOST_FLAGS));
++	else
++		printk(BIOS_ERR, "X542UQ: EC did not accept the event-mode command (PMC2 status %02x)\n",
++		       inb(EC_PMC2_CMD));
++}
+diff --git a/src/mainboard/asus/x542uq/ec.h b/src/mainboard/asus/x542uq/ec.h
+new file mode 100644
+index 00000000..8ff5ca89
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/ec.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef MAINBOARD_ASUS_X542UQ_EC_H
++#define MAINBOARD_ASUS_X542UQ_EC_H
++
++#include <types.h>
++
++/* Undo the EC's "GPU sensor missing" fan lock-out; safe to call repeatedly. */
++void x542uq_ec_fan_fixup(void);
++
++/* Tell the EC that boot is complete so it watches for sleep and power-off. */
++void x542uq_ec_boot_done(void);
++
++/* Make the EC deliver Fn keys, lid and other events as ACPI SCI queries. */
++void x542uq_ec_acpi_mode(void);
++
++/* Tell the EC the sleep state (3, 4 or 5) the OS is about to enter. */
++void x542uq_ec_sleep_notice(u8 slp_typ);
++
++#endif
+diff --git a/src/mainboard/asus/x542uq/ramstage.c b/src/mainboard/asus/x542uq/ramstage.c
+index 5d57d9a1..56824347 100644
+--- a/src/mainboard/asus/x542uq/ramstage.c
++++ b/src/mainboard/asus/x542uq/ramstage.c
+@@ -1,6 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
++#include <bootstate.h>
+ #include <soc/ramstage.h>
++#include "ec.h"
+ #include "gpio.h"
+ 
+ void mainboard_silicon_init_params(FSP_S_CONFIG *params)
+@@ -8,3 +10,17 @@ void mainboard_silicon_init_params(FSP_S_CONFIG *params)
+ 	/* Pads first: device power, USB switches and interrupts depend on them. */
+ 	gpio_configure_pads(gpio_table, ARRAY_SIZE(gpio_table));
+ }
++
++/*
++ * Second fan pass, in case the EC searched for the GPU sensor after
++ * romstage, and the "boot complete" notice the vendor firmware sends.
++ */
++static void x542uq_ec_fan_fixup_hook(void *unused)
++{
++	x542uq_ec_fan_fixup();
++	x542uq_ec_boot_done();
++	x542uq_ec_acpi_mode();
++}
++
++BOOT_STATE_INIT_ENTRY(BS_PAYLOAD_BOOT, BS_ON_ENTRY, x542uq_ec_fan_fixup_hook, NULL);
++BOOT_STATE_INIT_ENTRY(BS_OS_RESUME, BS_ON_ENTRY, x542uq_ec_fan_fixup_hook, NULL);
+diff --git a/src/mainboard/asus/x542uq/romstage.c b/src/mainboard/asus/x542uq/romstage.c
+index 4f9996c2..838b01d3 100644
+--- a/src/mainboard/asus/x542uq/romstage.c
++++ b/src/mainboard/asus/x542uq/romstage.c
+@@ -7,6 +7,8 @@
+ #include <spd_bin.h>
+ #include <string.h>
+ 
++#include "ec.h"
++
+ /* BIOS 311 configures both SPD bus pads as native function 1. */
+ static const struct pad_config spd_bus_pads[] = {
+ 	_PAD_CFG_STRUCT(GPP_C0, PAD_FUNC(NF1) | PAD_RESET(DEEP) |
+@@ -35,6 +37,9 @@ void mainboard_memory_init_params(FSPM_UPD *mupd)
+ 	/* Stock SMBIOS and SPD identify the installed SO-DIMM as B0, at 0x52. */
+ 	struct spd_block spd = { .addr_map = { [1] = 0x52 } };
+ 
++	/* As early as possible: stop the EC holding the fan at full speed. */
++	x542uq_ec_fan_fixup();
++
+ 	_Static_assert(sizeof(mem->RcompResistor) == sizeof(rcomp_resistors),
+ 		       "RcompResistor size mismatch");
+ 	_Static_assert(sizeof(mem->RcompTarget) == sizeof(rcomp_targets),
+diff --git a/src/mainboard/asus/x542uq/smihandler.c b/src/mainboard/asus/x542uq/smihandler.c
+new file mode 100644
+index 00000000..40fa2a7b
+--- /dev/null
++++ b/src/mainboard/asus/x542uq/smihandler.c
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <cpu/x86/smm.h>
++
++#include "ec.h"
++
++void mainboard_smi_sleep(u8 slp_typ)
++{
++	x542uq_ec_sleep_notice(slp_typ);
++}

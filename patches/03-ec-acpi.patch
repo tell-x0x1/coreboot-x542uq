@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coreboot-x542uq <coreboot-x542uq@localhost>
+Date: Sun, 27 Dec 2026 12:00:00 +0000
+Subject: [PATCH] mb/asus/x542uq: Add ACPI for the EC
+
+Battery, AC adapter, lid switch, sleep, airplane-mode and brightness
+keys.
+---
+ src/mainboard/asus/x542uq/acpi/ec.asl | 252 ++++++++++++++++++++++++++
+ 1 file changed, 252 insertions(+)
+
+diff --git a/src/mainboard/asus/x542uq/acpi/ec.asl b/src/mainboard/asus/x542uq/acpi/ec.asl
+index 853b0877..66903bcd 100644
+--- a/src/mainboard/asus/x542uq/acpi/ec.asl
++++ b/src/mainboard/asus/x542uq/acpi/ec.asl
+@@ -1 +1,253 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * Embedded controller: ITE IT8995, firmware F0KL2301.X542UQ.005.
++ *
++ * Events arrive through the standard ACPI EC interface at 0x62/0x66; the
++ * query numbers are the ones the vendor ACPI handles. Power and battery
++ * data are read from EC memory bank 9 through the EC memory window at I/O
++ * 0x381-0x383 (LPC generic decode 0x380 in the devicetree), the same way
++ * the vendor ACPI reads them.
++ *
++ * The lid switch is EC GPIO B1 (bit 1 of EC register 0x1602, 1 = open),
++ * read through the same window; the vendor ACPI reads it as EC "pin 0x11".
++ */
++
++#define EC_GPIO_B		0x1602	/* bit 1: lid open */
++#define EC_PWR_STATUS		0x0990	/* bit 0: AC present, bit 1: battery present */
++#define EC_BAT_STATE		0x0991	/* bit 1: charging, bit 3: critical */
++#define EC_BAT_TYPE		0x0993	/* 0xff: battery data not ready */
++#define EC_BAT_VOLTAGE		0x09a0	/* mV */
++#define EC_BAT_REMAINING	0x09a2	/* mAh */
++#define EC_BAT_FULL_CAP		0x09a4	/* mAh */
++#define EC_BAT_CURRENT		0x09aa	/* mA, signed */
++#define EC_BAT_DESIGN_CAP	0x09ac	/* mAh */
++#define EC_BAT_DESIGN_VOLT	0x09ae	/* mV */
++
++Device (EC0)
++{
++	Name (_HID, EisaId ("PNP0C09"))
++	Name (_UID, 0)
++	Name (_GPE, 0x50)	/* GPP_E16 */
++	Name (_CRS, ResourceTemplate ()
++	{
++		IO (Decode16, 0x62, 0x62, 0, 1)
++		IO (Decode16, 0x66, 0x66, 0, 1)
++	})
++
++	OperationRegion (EWIN, SystemIO, 0x381, 3)
++	Field (EWIN, ByteAcc, NoLock, Preserve)
++	{
++		EWAH, 8,	/* address, high byte */
++		EWAL, 8,	/* address, low byte */
++		EWDT, 8,	/* data */
++	}
++	Mutex (EWMX, 0)
++
++	/* Read one byte of EC memory. */
++	Method (ERB, 1, Serialized)
++	{
++		Acquire (EWMX, 0xffff)
++		EWAH = Arg0 >> 8
++		EWAL = Arg0 & 0xff
++		Local0 = EWDT
++		Release (EWMX)
++		Return (Local0)
++	}
++
++	/* Read a little-endian 16-bit word of EC memory. */
++	Method (ERW, 1, Serialized)
++	{
++		Local0 = ERB (Arg0)
++		Local1 = ERB (Arg0 + 1)
++		Return (Local0 | (Local1 << 8))
++	}
++
++	/* Battery data present and valid? */
++	Method (BRDY, 0, Serialized)
++	{
++		If (!(ERB (EC_PWR_STATUS) & 0x02)) {
++			Return (0)
++		}
++		If (ERB (EC_BAT_TYPE) == 0xff) {
++			Return (0)
++		}
++		Return (1)
++	}
++
++	Device (AC)
++	{
++		Name (_HID, "ACPI0003")
++		Name (_PCL, Package () { \_SB })
++
++		Method (_PSR, 0, Serialized)
++		{
++			Return (ERB (EC_PWR_STATUS) & 0x01)
++		}
++	}
++
++	Device (BAT0)
++	{
++		Name (_HID, EisaId ("PNP0C0A"))
++		Name (_UID, 0)
++		Name (_PCL, Package () { \_SB })
++
++		Method (_STA, 0, Serialized)
++		{
++			If (ERB (EC_PWR_STATUS) & 0x02) {
++				Return (0x1f)
++			}
++			Return (0x0f)
++		}
++
++		/* Capacities in mAh, as the battery reports them. */
++		Name (PBIF, Package (13)
++		{
++			1,		/* power unit: mA, mAh */
++			0xffffffff,	/* design capacity */
++			0xffffffff,	/* last full charge capacity */
++			1,		/* rechargeable */
++			0xffffffff,	/* design voltage */
++			0,		/* design capacity of warning */
++			0,		/* design capacity of low */
++			1,		/* granularity 1 */
++			1,		/* granularity 2 */
++			"ASUS Battery",	/* model */
++			"",		/* serial number */
++			"LION",		/* type */
++			"ASUSTeK",	/* OEM */
++		})
++
++		Method (_BIF, 0, Serialized)
++		{
++			If (!BRDY ()) {
++				Return (PBIF)
++			}
++			Local0 = ERW (EC_BAT_DESIGN_CAP)
++			Local1 = ERW (EC_BAT_FULL_CAP)
++			PBIF[1] = Local0
++			PBIF[2] = Local1
++			PBIF[4] = ERW (EC_BAT_DESIGN_VOLT)
++			PBIF[5] = Local0 / 10	/* warning at 10 % */
++			PBIF[6] = Local0 / 100	/* low at 1 % */
++			PBIF[7] = Local0 / 100
++			PBIF[8] = Local0 / 100
++			Return (PBIF)
++		}
++
++		Name (PBST, Package (4) { 0, 0xffffffff, 0xffffffff, 0xffffffff })
++
++		Method (_BST, 0, Serialized)
++		{
++			If (!BRDY ()) {
++				PBST[0] = 0
++				PBST[1] = 0xffffffff
++				PBST[2] = 0xffffffff
++				PBST[3] = 0xffffffff
++				Return (PBST)
++			}
++
++			Local0 = ERB (EC_BAT_STATE)
++			Local1 = 0
++			If (Local0 & 0x02) {
++				Local1 = 2		/* charging */
++			} ElseIf (!(ERB (EC_PWR_STATUS) & 0x01)) {
++				Local1 = 1		/* discharging */
++			}
++			If (Local0 & 0x08) {
++				Local1 |= 4		/* critical */
++			}
++			PBST[0] = Local1
++
++			Local2 = ERW (EC_BAT_CURRENT)
++			If (Local2 >= 0x8000) {
++				Local2 = 0x10000 - Local2
++			}
++			PBST[1] = Local2
++			PBST[2] = ERW (EC_BAT_REMAINING)
++			PBST[3] = ERW (EC_BAT_VOLTAGE)
++			Return (PBST)
++		}
++	}
++
++	/* Airplane-mode key; Linux's asus-wireless driver binds to ATK4002. */
++	Device (ASHS)
++	{
++		Name (_HID, "ATK4002")
++
++		Method (HSWC, 1, Serialized)
++		{
++			If (Arg0 == 0x80) {
++				Return (1)	/* method supported */
++			}
++			Return (0)		/* no airplane-mode LED control */
++		}
++	}
++
++	Device (LID0)
++	{
++		Name (_HID, EisaId ("PNP0C0D"))
++
++		Method (_LID, 0, Serialized)
++		{
++			Return ((ERB (EC_GPIO_B) >> 1) & 1)
++		}
++	}
++
++	Device (SLPB)
++	{
++		Name (_HID, EisaId ("PNP0C0E"))
++	}
++
++	Method (_Q0A, 0, Serialized)	/* sleep key */
++	{
++		Notify (SLPB, 0x80)
++	}
++
++	Method (_Q0B, 0, Serialized)	/* airplane-mode key */
++	{
++		Notify (ASHS, 0x88)
++	}
++
++	Method (_Q0E, 0, Serialized)	/* brightness down */
++	{
++		\_SB.PCI0.GFX0.DECB ()
++	}
++
++	Method (_Q0F, 0, Serialized)	/* brightness up */
++	{
++		\_SB.PCI0.GFX0.INCB ()
++	}
++
++	Method (_Q80, 0, Serialized)	/* lid opened or closed */
++	{
++		Notify (LID0, 0x80)
++	}
++
++	Method (_QA0, 0, Serialized)	/* AC adapter plugged or unplugged */
++	{
++		Notify (AC, 0x80)
++		Notify (BAT0, 0x80)
++	}
++
++	Method (_QA1, 0, Serialized)	/* battery inserted or removed */
++	{
++		Notify (BAT0, 0x81)
++		Notify (BAT0, 0x80)
++	}
++
++	Method (_QA3, 0, Serialized)	/* battery status changed */
++	{
++		Notify (BAT0, 0x80)
++	}
++
++	Method (_QA5, 0, Serialized)	/* battery low */
++	{
++		Notify (BAT0, 0x80)
++	}
++
++	Method (_QAC, 0, Serialized)	/* battery status changed */
++	{
++		Notify (BAT0, 0x80)
++	}
++}

@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: coreboot-x542uq <coreboot-x542uq@localhost>
+Date: Sun, 27 Dec 2026 12:00:00 +0000
+Subject: [PATCH] mb/asus/x542uq: Do not arm the power-button SMI
+
+Workaround. The EC sends power-button events on its own, and
+coreboot's power-button SMI turned them into a power-off before the OS
+started. Touches soc/intel/skylake/pmc.c.
+---
+ src/mainboard/asus/x542uq/Kconfig    |  7 +++++++
+ src/mainboard/asus/x542uq/ramstage.c | 21 +++++++++++++++++++++
+ src/soc/intel/skylake/pmc.c          |  7 +++++++
+ 3 files changed, 35 insertions(+)
+
+diff --git a/src/mainboard/asus/x542uq/Kconfig b/src/mainboard/asus/x542uq/Kconfig
+index 5d58c916..96525281 100644
+--- a/src/mainboard/asus/x542uq/Kconfig
++++ b/src/mainboard/asus/x542uq/Kconfig
+@@ -34,6 +34,13 @@ config DIMM_SPD_SIZE
+ config FMDFILE
+ 	default "src/mainboard/asus/x542uq/flash.fmd"
+ 
++config X542UQ_NO_PWRBTN_SMI
++	def_bool y
++	help
++	  Bring-up debug: never arm coreboot's "power button = power off"
++	  SMI before the OS. The EC sends power-button events on its own,
++	  and the SMI turned those into unwanted power-offs.
++
+ config X542UQ_EC_AREA_FILE
+ 	string "Stock contents of the EC area (first 128 KiB of the BIOS region)"
+ 	default "binaries/x542uq/ec.bin"
+diff --git a/src/mainboard/asus/x542uq/ramstage.c b/src/mainboard/asus/x542uq/ramstage.c
+index 56824347..8a886e1f 100644
+--- a/src/mainboard/asus/x542uq/ramstage.c
++++ b/src/mainboard/asus/x542uq/ramstage.c
+@@ -1,6 +1,9 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
+ #include <bootstate.h>
++#include <console/console.h>
++#include <intelblocks/pmclib.h>
++#include <soc/pm.h>
+ #include <soc/ramstage.h>
+ #include "ec.h"
+ #include "gpio.h"
+@@ -11,6 +14,24 @@ void mainboard_silicon_init_params(FSP_S_CONFIG *params)
+ 	gpio_configure_pads(gpio_table, ARRAY_SIZE(gpio_table));
+ }
+ 
++/*
++ * Bring-up debug: coreboot arms the power-button SMI just before the
++ * payload, and that SMI powers the laptop off at once while no OS is
++ * running. The ASUS EC appears to send power-button events on its own,
++ * which turns every boot into a power-off/power-on loop. Disarm it again
++ * so the payload stays up. A 4-second hold still forces power off.
++ */
++static void x542uq_disarm_pwrbtn_smi(void *unused)
++{
++	uint16_t pm1_en = pmc_read_pm1_enable();
++
++	pmc_enable_pm1(pm1_en & ~PWRBTN_EN);
++	printk(BIOS_INFO, "X542UQ: power-button SMI disarmed (PM1_EN %04x -> %04x)\n",
++	       pm1_en, pmc_read_pm1_enable());
++}
++
++BOOT_STATE_INIT_ENTRY(BS_PAYLOAD_BOOT, BS_ON_ENTRY, x542uq_disarm_pwrbtn_smi, NULL);
++
+ /*
+  * Second fan pass, in case the EC searched for the GPU sensor after
+  * romstage, and the "boot complete" notice the vendor firmware sends.
+diff --git a/src/soc/intel/skylake/pmc.c b/src/soc/intel/skylake/pmc.c
+index 7c8d7c10..278b801f 100644
+--- a/src/soc/intel/skylake/pmc.c
++++ b/src/soc/intel/skylake/pmc.c
+@@ -122,6 +122,13 @@ static void pm1_enable_pwrbtn_smi(void *unused)
+ 	 * any shutdowns because of power button presses due to power button
+ 	 * press in resume path.
+ 	 */
++	/*
++	 * X542UQ bring-up debug (not for upstream): the ASUS EC sends its own
++	 * power-button events, and the SMI would power off before the OS.
++	 */
++	if (CONFIG(X542UQ_NO_PWRBTN_SMI))
++		return;
++
+ 	pmc_update_pm1_enable(PWRBTN_EN);
+ }
+ 
